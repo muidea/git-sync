@@ -266,8 +266,10 @@ muidea/billing-core      up_to_date   4c5b6a7   2026-11-18 02:00:03   128.0 MB  
 
 ```text
 /data/github-backups/
-├── .backup.lock                      # 全局单实例排他文件锁 (flock)
+├── .backup.lock                      # 全局单实例排他文件锁 (flock，保护镜像同步与 repo_ledger.json)
+├── .targets.lock                     # 动态白名单互斥文件锁 (flock，保护 targets.json 读写)
 ├── .tmp_clones/                      # 首次克隆临时暂存区 (成功后原子 mv 至 repos/，防半成品)
+├── targets.json                      # 动态纳管项目白名单清单
 ├── status_summary.json               # 最近一次备份批次的全局运行摘要
 ├── repo_ledger.json                  # 全量仓库同步状态与元数据账本
 ├── repos/                            # 活跃裸仓库存储根目录 (含 retain 的失管库与保留的 missing 库)
@@ -459,7 +461,7 @@ observability:
 
 1. **静态配置与动态清单分离**：
    * `config.yaml` 保持为**只读基础设施配置**（`storage`、`auth`、`defaults`、`sync`、`network`、`safety`、`observability`、`server`），适配 Docker `:ro` 只读挂载。
-   * 动态纳管项目清单独立存储为 `<root_dir>/targets.json`（使用原子写 `WriteFileAtomic` 持久化，受进程内读写锁及全局 `.backup.lock` 保护）。
+   * 动态纳管项目清单独立存储为 `<root_dir>/targets.json`（使用原子写 `WriteFileAtomic` 持久化，受进程内锁及独立 `.targets.lock` 保护，与 `.backup.lock` 解耦，确保同步任务运行期间仍可正常执行项目增删改）。
    * **平滑迁移兼容**：首次启动若 `<root_dir>/targets.json` 不存在且 `config.yaml` 中定义了 `targets:`，自动将其迁移导入 `targets.json`；后续由 API / Web UI / `targets add|remove` 统一维护 `targets.json`。
 2. **CLI 与服务模式共存**：
    * 新增 `git-backup serve [--config <path>] [--listen <addr>]`：内置定时调度器（按周期自动入队全量 `sync` 与周报）、异步任务队列（`JobManager`）、REST API、`/metrics` 与内嵌 Web UI。

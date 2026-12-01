@@ -84,29 +84,49 @@ type AbnormalReport struct {
 	LastError           string     `json:"last_error"`
 }
 
-// FileLock wraps an exclusive non-blocking flock handle on .backup.lock.
+// FileLock wraps an exclusive flock handle on a lock file (.backup.lock or .targets.lock).
 type FileLock struct {
 	file *os.File
 }
 
 // AcquireLock opens rootDir/.backup.lock and acquires a non-blocking exclusive flock.
 func AcquireLock(rootDir string) (*FileLock, error) {
+	return acquireLockFile(rootDir, ".backup.lock", false)
+}
+
+// AcquireTargetsLock opens rootDir/.targets.lock and acquires a blocking exclusive flock
+// to serialize whitelist reads/writes independently of long-running backup syncs.
+func AcquireTargetsLock(rootDir string) (*FileLock, error) {
+	return acquireLockFile(rootDir, ".targets.lock", true)
+}
+
+func acquireLockFile(rootDir, fileName string, blocking bool) (*FileLock, error) {
 	if err := ensureDir(rootDir); err != nil {
 		return nil, fmt.Errorf("ensure root_dir %q: %w", rootDir, err)
 	}
-	lockPath := filepath.Join(rootDir, ".backup.lock")
+	lockPath := filepath.Join(rootDir, fileName)
 	f, err := os.OpenFile(lockPath, os.O_CREATE|os.O_RDWR, 0o600)
 	if err != nil {
 		return nil, fmt.Errorf("open lock file %q: %w", lockPath, err)
 	}
-	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+	how := syscall.LOCK_EX
+	if !blocking {
+		how |= syscall.LOCK_NB
+	}
+	for {
+		err = syscall.Flock(int(f.Fd()), how)
+		if err == nil {
+			return &FileLock{file: f}, nil
+		}
+		if blocking && errors.Is(err, syscall.EINTR) {
+			continue
+		}
 		_ = f.Close()
-		if errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN) {
+		if !blocking && (errors.Is(err, syscall.EWOULDBLOCK) || errors.Is(err, syscall.EAGAIN)) {
 			return nil, ErrLockBusy
 		}
 		return nil, fmt.Errorf("acquire flock on %q: %w", lockPath, err)
 	}
-	return &FileLock{file: f}, nil
 }
 
 func (l *FileLock) Release() error {

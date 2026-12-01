@@ -56,8 +56,14 @@ func New(cfg *config.Config, logger *slog.Logger, hooks *app.Hooks) (*Server, er
 	}
 
 	// Ensure targets.json is initialized/migrated at server startup.
-	if _, _, err := ledger.LoadOrMigrateTargets(cfg.Storage.RootDir, cfg.Targets); err != nil {
-		return nil, fmt.Errorf("initialize targets.json: %w", err)
+	targetsLock, err := ledger.AcquireTargetsLock(cfg.Storage.RootDir)
+	if err != nil {
+		return nil, fmt.Errorf("acquire targets lock: %w", err)
+	}
+	_, _, migrateErr := ledger.LoadOrMigrateTargets(cfg.Storage.RootDir, cfg.Targets)
+	_ = targetsLock.Release()
+	if migrateErr != nil {
+		return nil, fmt.Errorf("initialize targets.json: %w", migrateErr)
 	}
 
 	return &Server{
@@ -478,13 +484,9 @@ func (s *Server) handleTargetsAdd(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.targetsMu.Lock()
-	lock, lockErr := ledger.AcquireLock(s.cfg.Storage.RootDir)
+	lock, lockErr := ledger.AcquireTargetsLock(s.cfg.Storage.RootDir)
 	if lockErr != nil {
 		s.targetsMu.Unlock()
-		if errors.Is(lockErr, ledger.ErrLockBusy) {
-			writeJSONError(w, http.StatusConflict, "another sync operation holds .backup.lock; retry shortly")
-			return
-		}
 		writeJSONError(w, http.StatusInternalServerError, lockErr.Error())
 		return
 	}
@@ -509,16 +511,20 @@ func (s *Server) handleTargetsAdd(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var triggeredJob *JobSnapshot
+	syncDeferred := false
 	if r.URL.Query().Get("sync_now") == "true" {
 		j, _, jErr := s.jobs.StartSync(context.Background(), "add_sync", []string{tc.Repo})
 		if jErr == nil {
 			triggeredJob = &j
+		} else if errors.Is(jErr, ErrJobBusy) {
+			syncDeferred = true
 		}
 	}
 
 	writeJSON(w, http.StatusCreated, map[string]any{
-		"target": tc,
-		"job":    triggeredJob,
+		"target":        tc,
+		"job":           triggeredJob,
+		"sync_deferred": syncDeferred,
 	})
 }
 
@@ -531,13 +537,9 @@ func (s *Server) handleTargetPatch(w http.ResponseWriter, r *http.Request) {
 	}
 
 	s.targetsMu.Lock()
-	lock, lockErr := ledger.AcquireLock(s.cfg.Storage.RootDir)
+	lock, lockErr := ledger.AcquireTargetsLock(s.cfg.Storage.RootDir)
 	if lockErr != nil {
 		s.targetsMu.Unlock()
-		if errors.Is(lockErr, ledger.ErrLockBusy) {
-			writeJSONError(w, http.StatusConflict, "another sync operation holds .backup.lock; retry shortly")
-			return
-		}
 		writeJSONError(w, http.StatusInternalServerError, lockErr.Error())
 		return
 	}
@@ -569,13 +571,9 @@ func (s *Server) handleTargetDelete(w http.ResponseWriter, r *http.Request) {
 	repoName := r.PathValue("owner") + "/" + r.PathValue("repo")
 
 	s.targetsMu.Lock()
-	lock, lockErr := ledger.AcquireLock(s.cfg.Storage.RootDir)
+	lock, lockErr := ledger.AcquireTargetsLock(s.cfg.Storage.RootDir)
 	if lockErr != nil {
 		s.targetsMu.Unlock()
-		if errors.Is(lockErr, ledger.ErrLockBusy) {
-			writeJSONError(w, http.StatusConflict, "another sync operation holds .backup.lock; retry shortly")
-			return
-		}
 		writeJSONError(w, http.StatusInternalServerError, lockErr.Error())
 		return
 	}
@@ -587,16 +585,6 @@ func (s *Server) handleTargetDelete(w http.ResponseWriter, r *http.Request) {
 		canonical, removed, err = tf.Remove(repoName)
 		if err == nil && removed {
 			err = ledger.SaveTargets(s.cfg.Storage.RootDir, tf)
-			if err == nil {
-				if repLedger, lErr := ledger.LoadLedger(s.cfg.Storage.RootDir); lErr == nil {
-					if rec := repLedger.FindByFullName(canonical); rec != nil {
-						rec.State = ledger.StatusUnmanaged
-						rec.LastError = ""
-						repLedger.UpdatedAt = time.Now().UTC()
-						_ = ledger.SaveLedger(s.cfg.Storage.RootDir, repLedger)
-					}
-				}
-			}
 		}
 	}
 	_ = lock.Release()
@@ -611,9 +599,26 @@ func (s *Server) handleTargetDelete(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	ledgerDeferred := false
+	backupLock, bErr := ledger.AcquireLock(s.cfg.Storage.RootDir)
+	if bErr == nil {
+		if repLedger, lErr := ledger.LoadLedger(s.cfg.Storage.RootDir); lErr == nil {
+			if rec := repLedger.FindByFullName(canonical); rec != nil {
+				rec.State = ledger.StatusUnmanaged
+				rec.LastError = ""
+				repLedger.UpdatedAt = time.Now().UTC()
+				_ = ledger.SaveLedger(s.cfg.Storage.RootDir, repLedger)
+			}
+		}
+		_ = backupLock.Release()
+	} else if errors.Is(bErr, ledger.ErrLockBusy) {
+		ledgerDeferred = true
+	}
+
 	writeJSON(w, http.StatusOK, map[string]any{
 		"removed":          canonical,
 		"unmanaged_policy": s.cfg.Defaults.UnmanagedPolicy,
+		"ledger_deferred":  ledgerDeferred,
 	})
 }
 

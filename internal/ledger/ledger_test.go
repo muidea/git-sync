@@ -34,6 +34,55 @@ func TestLockAcquireAndContention(t *testing.T) {
 	_ = lock2.Release()
 }
 
+func TestTargetsLockIndependentOfBackupLock(t *testing.T) {
+	root := t.TempDir()
+
+	backupLock, err := AcquireLock(root)
+	if err != nil {
+		t.Fatalf("AcquireLock failed: %v", err)
+	}
+	defer backupLock.Release()
+
+	// Acquiring .targets.lock must succeed immediately even while .backup.lock is held.
+	targetsLock, err := AcquireTargetsLock(root)
+	if err != nil {
+		t.Fatalf("AcquireTargetsLock while .backup.lock held failed: %v", err)
+	}
+
+	acquired := make(chan *FileLock, 1)
+	errCh := make(chan error, 1)
+	go func() {
+		l, lErr := AcquireTargetsLock(root)
+		if lErr != nil {
+			errCh <- lErr
+			return
+		}
+		acquired <- l
+	}()
+
+	select {
+	case l := <-acquired:
+		_ = l.Release()
+		t.Fatal("expected concurrent AcquireTargetsLock to block while targetsLock held")
+	case lErr := <-errCh:
+		t.Fatalf("unexpected error in concurrent AcquireTargetsLock: %v", lErr)
+	case <-time.After(80 * time.Millisecond):
+	}
+
+	if err := targetsLock.Release(); err != nil {
+		t.Fatalf("release targetsLock failed: %v", err)
+	}
+
+	select {
+	case l := <-acquired:
+		_ = l.Release()
+	case lErr := <-errCh:
+		t.Fatalf("concurrent AcquireTargetsLock failed after release: %v", lErr)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for concurrent AcquireTargetsLock after release")
+	}
+}
+
 func TestLedgerSaveLoadAndTrashCleanup(t *testing.T) {
 	root := t.TempDir()
 	now := time.Date(2026, 11, 18, 10, 0, 0, 0, time.UTC)

@@ -182,7 +182,7 @@ func RunTargetsList(cfg *config.Config, out io.Writer) int {
 	return ExitOK
 }
 
-// RunTargetsAdd adds a repository to targets.json under .backup.lock.
+// RunTargetsAdd adds a repository to targets.json under .targets.lock.
 func RunTargetsAdd(ctx context.Context, cfg *config.Config, tc config.TargetConfig, checkRemote bool, out io.Writer, hooks *Hooks) int {
 	if out == nil {
 		out = os.Stdout
@@ -213,13 +213,9 @@ func RunTargetsAdd(ctx context.Context, cfg *config.Config, tc config.TargetConf
 		}
 	}
 
-	lock, err := ledger.AcquireLock(cfg.Storage.RootDir)
+	lock, err := ledger.AcquireTargetsLock(cfg.Storage.RootDir)
 	if err != nil {
-		if errors.Is(err, ledger.ErrLockBusy) {
-			fmt.Fprintln(os.Stderr, "ERROR: backup lock is held by another process; retry shortly")
-			return ExitFatal
-		}
-		fmt.Fprintf(os.Stderr, "ERROR: acquire lock: %v\n", err)
+		fmt.Fprintf(os.Stderr, "ERROR: acquire targets lock: %v\n", err)
 		return ExitFatal
 	}
 	defer func() { _ = lock.Release() }()
@@ -241,51 +237,63 @@ func RunTargetsAdd(ctx context.Context, cfg *config.Config, tc config.TargetConf
 	return ExitOK
 }
 
-// RunTargetsRemove removes a repository from targets.json and marks its ledger entry unmanaged.
+// RunTargetsRemove removes a repository from targets.json under .targets.lock
+// and marks its ledger entry unmanaged when .backup.lock is available.
 func RunTargetsRemove(cfg *config.Config, repo string, out io.Writer) int {
 	if out == nil {
 		out = os.Stdout
 	}
-	lock, err := ledger.AcquireLock(cfg.Storage.RootDir)
+	targetsLock, err := ledger.AcquireTargetsLock(cfg.Storage.RootDir)
 	if err != nil {
-		if errors.Is(err, ledger.ErrLockBusy) {
-			fmt.Fprintln(os.Stderr, "ERROR: backup lock is held by another process; retry shortly")
-			return ExitFatal
-		}
-		fmt.Fprintf(os.Stderr, "ERROR: acquire lock: %v\n", err)
+		fmt.Fprintf(os.Stderr, "ERROR: acquire targets lock: %v\n", err)
 		return ExitFatal
 	}
-	defer func() { _ = lock.Release() }()
 
 	tf, _, err := ledger.LoadOrMigrateTargets(cfg.Storage.RootDir, cfg.Targets)
 	if err != nil {
+		_ = targetsLock.Release()
 		fmt.Fprintf(os.Stderr, "ERROR: load targets: %v\n", err)
 		return ExitFatal
 	}
 	name, removed, err := tf.Remove(repo)
 	if err != nil {
+		_ = targetsLock.Release()
 		fmt.Fprintf(os.Stderr, "ERROR: %v\n", err)
 		return ExitFatal
 	}
 	if !removed {
+		_ = targetsLock.Release()
 		fmt.Fprintf(os.Stderr, "ERROR: repository %q not found in targets\n", name)
 		return ExitFatal
 	}
 	if err := ledger.SaveTargets(cfg.Storage.RootDir, tf); err != nil {
+		_ = targetsLock.Release()
 		fmt.Fprintf(os.Stderr, "ERROR: save targets.json: %v\n", err)
 		return ExitFatal
 	}
+	_ = targetsLock.Release()
 
-	// Mark ledger entry unmanaged immediately so status reflects the change before next sync.
-	if repLedger, lErr := ledger.LoadLedger(cfg.Storage.RootDir); lErr == nil {
-		if rec := repLedger.FindByFullName(name); rec != nil {
-			rec.State = ledger.StatusUnmanaged
-			rec.LastError = ""
-			repLedger.UpdatedAt = time.Now().UTC()
-			_ = ledger.SaveLedger(cfg.Storage.RootDir, repLedger)
+	// Mark ledger entry unmanaged immediately if no sync holds .backup.lock; otherwise defer to next full sync.
+	ledgerDeferred := false
+	backupLock, lockErr := ledger.AcquireLock(cfg.Storage.RootDir)
+	if lockErr == nil {
+		if repLedger, lErr := ledger.LoadLedger(cfg.Storage.RootDir); lErr == nil {
+			if rec := repLedger.FindByFullName(name); rec != nil {
+				rec.State = ledger.StatusUnmanaged
+				rec.LastError = ""
+				repLedger.UpdatedAt = time.Now().UTC()
+				_ = ledger.SaveLedger(cfg.Storage.RootDir, repLedger)
+			}
 		}
+		_ = backupLock.Release()
+	} else if errors.Is(lockErr, ledger.ErrLockBusy) {
+		ledgerDeferred = true
 	}
 
-	fmt.Fprintf(out, "Removed %s from whitelist (local backup retained/archived per unmanaged_policy=%s)\n", name, cfg.Defaults.UnmanagedPolicy)
+	if ledgerDeferred {
+		fmt.Fprintf(out, "Removed %s from whitelist (sync holds .backup.lock; ledger unmanaged status will update on next full sync; unmanaged_policy=%s)\n", name, cfg.Defaults.UnmanagedPolicy)
+	} else {
+		fmt.Fprintf(out, "Removed %s from whitelist (local backup retained/archived per unmanaged_policy=%s)\n", name, cfg.Defaults.UnmanagedPolicy)
+	}
 	return ExitOK
 }

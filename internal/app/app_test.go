@@ -341,3 +341,98 @@ func TestIsRetryableGitError(t *testing.T) {
 		}
 	}
 }
+
+func TestTargetsAddRemoveWhileBackupLockHeld(t *testing.T) {
+	root := t.TempDir()
+	cfg := &config.Config{
+		Storage:  config.StorageConfig{RootDir: root},
+		Defaults: config.DefaultsConfig{UnmanagedPolicy: "retain"},
+	}
+
+	// Seed initial targets.json and repo_ledger.json.
+	tf := &ledger.TargetsFile{
+		Targets: []config.TargetConfig{
+			{Repo: "muidea/existing"},
+			{Repo: "muidea/second"},
+		},
+	}
+	if err := ledger.SaveTargets(root, tf); err != nil {
+		t.Fatal(err)
+	}
+	repLedger := ledger.NewEmptyLedger()
+	repLedger.Repositories["1"] = &ledger.RepoRecord{
+		ID:       1,
+		FullName: "muidea/existing",
+		State:    ledger.StatusUpToDate,
+	}
+	repLedger.Repositories["2"] = &ledger.RepoRecord{
+		ID:       2,
+		FullName: "muidea/second",
+		State:    ledger.StatusUpToDate,
+	}
+	if err := ledger.SaveLedger(root, repLedger); err != nil {
+		t.Fatal(err)
+	}
+
+	backupLock, err := ledger.AcquireLock(root)
+	if err != nil {
+		t.Fatalf("AcquireLock failed: %v", err)
+	}
+
+	var addOut bytes.Buffer
+	if code := RunTargetsAdd(context.Background(), cfg, config.TargetConfig{Repo: "git@github.com:muidea/added.git"}, false, &addOut, nil); code != ExitOK {
+		_ = backupLock.Release()
+		t.Fatalf("RunTargetsAdd while .backup.lock held returned %d", code)
+	}
+
+	var rmOut bytes.Buffer
+	if code := RunTargetsRemove(cfg, "muidea/existing", &rmOut); code != ExitOK {
+		_ = backupLock.Release()
+		t.Fatalf("RunTargetsRemove while .backup.lock held returned %d", code)
+	}
+	if !strings.Contains(rmOut.String(), ".backup.lock") {
+		_ = backupLock.Release()
+		t.Fatalf("expected deferred ledger note in output, got: %s", rmOut.String())
+	}
+
+	// Verify targets.json updated and repo_ledger.json was NOT overwritten while .backup.lock was held.
+	loadedTF, _, err := ledger.LoadOrMigrateTargets(root, nil)
+	if err != nil {
+		_ = backupLock.Release()
+		t.Fatal(err)
+	}
+	if idx, _ := loadedTF.Find("muidea/added"); idx < 0 {
+		_ = backupLock.Release()
+		t.Fatalf("expected muidea/added in targets.json, got %+v", loadedTF.Targets)
+	}
+	if idx, _ := loadedTF.Find("muidea/existing"); idx >= 0 {
+		_ = backupLock.Release()
+		t.Fatalf("expected muidea/existing removed from targets.json, got %+v", loadedTF.Targets)
+	}
+	loadedLedger, err := ledger.LoadLedger(root)
+	if err != nil {
+		_ = backupLock.Release()
+		t.Fatal(err)
+	}
+	if loadedLedger.Repositories["1"].State != ledger.StatusUpToDate {
+		_ = backupLock.Release()
+		t.Fatalf("expected ledger entry 1 to remain up_to_date while .backup.lock held, got %s", loadedLedger.Repositories["1"].State)
+	}
+
+	if err := backupLock.Release(); err != nil {
+		t.Fatal(err)
+	}
+
+	// After .backup.lock is released, RunTargetsRemove updates ledger immediately.
+	var rmOut2 bytes.Buffer
+	if code := RunTargetsRemove(cfg, "muidea/second", &rmOut2); code != ExitOK {
+		t.Fatalf("RunTargetsRemove after release returned %d", code)
+	}
+	loadedLedger2, err := ledger.LoadLedger(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loadedLedger2.Repositories["2"].State != ledger.StatusUnmanaged {
+		t.Fatalf("expected ledger entry 2 to be unmanaged after lock release, got %s", loadedLedger2.Repositories["2"].State)
+	}
+}

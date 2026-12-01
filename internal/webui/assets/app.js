@@ -306,8 +306,12 @@ window.__openEdit = (repo) => {
 window.__removeTarget = async (repo) => {
   if (!confirm(`确认将 ${repo} 移出白名单？\n本地已有备份目录将按 unmanaged_policy 保留，不会被直接物理删除。`)) return;
   try {
-    await api(`/api/v1/targets/${repo}`, { method: "DELETE" });
-    toast(`已将 ${repo} 移出白名单`);
+    const res = await api(`/api/v1/targets/${repo}`, { method: "DELETE" });
+    if (res && res.ledger_deferred) {
+      toast(`已将 ${repo} 移出白名单（当前有同步任务运行中，失管状态将在下次全量同步更新）`);
+    } else {
+      toast(`已将 ${repo} 移出白名单`);
+    }
     await refreshAll();
   } catch (e) { toast(e.message); }
 };
@@ -365,12 +369,17 @@ function bindUI() {
     const check = document.getElementById("addCheckRemote").checked;
     const syncNow = document.getElementById("addSyncNow").checked;
     try {
-      await api(`/api/v1/targets?check=${check}&sync_now=${syncNow}`, {
+      const res = await api(`/api/v1/targets?check=${check}&sync_now=${syncNow}`, {
         method: "POST",
         body: JSON.stringify(payload),
       });
       hideModal("addTargetModal");
-      toast(`已添加 ${payload.repo}`);
+      const name = (res && res.target && res.target.repo) ? res.target.repo : payload.repo;
+      if ((res && res.sync_deferred) || (syncNow && !(res && res.job))) {
+        toast(`已添加 ${name}（当前有同步任务运行中，将在后续同步生效）`);
+      } else {
+        toast(`已添加 ${name}`);
+      }
       await refreshAll();
     } catch (err) {
       errEl.textContent = err.message;

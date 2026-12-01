@@ -17,6 +17,7 @@ import (
 	"github.com/muidea/git-backup/internal/auth"
 	"github.com/muidea/git-backup/internal/config"
 	"github.com/muidea/git-backup/internal/github"
+	"github.com/muidea/git-backup/internal/ledger"
 )
 
 func runGit(t *testing.T, dir string, args ...string) {
@@ -252,5 +253,153 @@ server:
 	}
 	if _, err := os.Stat(filepath.Join(backupRoot, "repos", "muidea", "alpha.git", "HEAD")); err != nil {
 		t.Fatalf("expected local mirror directory to be retained on DELETE target, err=%v", err)
+	}
+}
+
+func TestTargetsCRUDWhileBackupLockHeld(t *testing.T) {
+	backupRoot := t.TempDir()
+	t.Setenv("TEST_API_TOK_LOCK", "api_secret_lock")
+
+	cfg := &config.Config{
+		Storage: config.StorageConfig{RootDir: backupRoot},
+		Auth:    config.AuthConfig{Mode: "none"},
+		Defaults: config.DefaultsConfig{
+			UnmanagedPolicy: "retain",
+		},
+		Server: config.ServerConfig{
+			Listen:      "0.0.0.0:8080",
+			APITokenEnv: "TEST_API_TOK_LOCK",
+		},
+	}
+
+	// Seed initial targets and ledger entries.
+	if err := ledger.SaveTargets(backupRoot, &ledger.TargetsFile{
+		Targets: []config.TargetConfig{
+			{Repo: "muidea/alpha"},
+			{Repo: "muidea/beta"},
+		},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repLedger := ledger.NewEmptyLedger()
+	repLedger.Repositories["1"] = &ledger.RepoRecord{
+		ID:       1,
+		FullName: "muidea/alpha",
+		State:    ledger.StatusUpToDate,
+	}
+	repLedger.Repositories["2"] = &ledger.RepoRecord{
+		ID:       2,
+		FullName: "muidea/beta",
+		State:    ledger.StatusUpToDate,
+	}
+	if err := ledger.SaveLedger(backupRoot, repLedger); err != nil {
+		t.Fatal(err)
+	}
+
+	srv, err := New(cfg, app.NewLogger(config.ObservabilityConfig{LogFormat: "text", LogLevel: "info"}, io.Discard), nil)
+	if err != nil {
+		t.Fatalf("New server failed: %v", err)
+	}
+	handler := srv.Handler()
+
+	doAuth := func(method, target, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(method, target, bytes.NewBufferString(body))
+		req.Header.Set("Authorization", "Bearer api_secret_lock")
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		handler.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Simulate an ongoing sync holding .backup.lock.
+	backupLock, err := ledger.AcquireLock(backupRoot)
+	if err != nil {
+		t.Fatalf("AcquireLock failed: %v", err)
+	}
+
+	// 1. POST /api/v1/targets succeeds while .backup.lock is held.
+	addRec := doAuth(http.MethodPost, "/api/v1/targets", `{"repo":"git@github.com:muidea/sshward.git"}`)
+	if addRec.Code != http.StatusCreated {
+		_ = backupLock.Release()
+		t.Fatalf("expected 201 on add while .backup.lock held, got %d: %s", addRec.Code, addRec.Body.String())
+	}
+	tf, _, err := ledger.LoadOrMigrateTargets(backupRoot, nil)
+	if err != nil {
+		_ = backupLock.Release()
+		t.Fatal(err)
+	}
+	if idx, _ := tf.Find("muidea/sshward"); idx < 0 {
+		_ = backupLock.Release()
+		t.Fatalf("expected muidea/sshward in targets.json, got %+v", tf.Targets)
+	}
+
+	// 2. PATCH /api/v1/targets succeeds while .backup.lock is held.
+	patchRec := doAuth(http.MethodPatch, "/api/v1/targets/muidea/sshward", `{"enable_lfs":"true"}`)
+	if patchRec.Code != http.StatusOK {
+		_ = backupLock.Release()
+		t.Fatalf("expected 200 on patch while .backup.lock held, got %d: %s", patchRec.Code, patchRec.Body.String())
+	}
+
+	// 3. DELETE /api/v1/targets removes from targets.json and defers ledger update when .backup.lock is held.
+	delRec := doAuth(http.MethodDelete, "/api/v1/targets/muidea/alpha", "")
+	if delRec.Code != http.StatusOK {
+		_ = backupLock.Release()
+		t.Fatalf("expected 200 on delete while .backup.lock held, got %d: %s", delRec.Code, delRec.Body.String())
+	}
+	var delResp struct {
+		Removed        string `json:"removed"`
+		LedgerDeferred bool   `json:"ledger_deferred"`
+	}
+	if err := json.Unmarshal(delRec.Body.Bytes(), &delResp); err != nil {
+		_ = backupLock.Release()
+		t.Fatal(err)
+	}
+	if delResp.Removed != "muidea/alpha" || !delResp.LedgerDeferred {
+		_ = backupLock.Release()
+		t.Fatalf("unexpected delete response while .backup.lock held: %+v", delResp)
+	}
+	tfAfterDel, _, err := ledger.LoadOrMigrateTargets(backupRoot, nil)
+	if err != nil {
+		_ = backupLock.Release()
+		t.Fatal(err)
+	}
+	if idx, _ := tfAfterDel.Find("muidea/alpha"); idx >= 0 {
+		_ = backupLock.Release()
+		t.Fatalf("expected muidea/alpha removed from targets.json")
+	}
+	ledgerAfterDel, err := ledger.LoadLedger(backupRoot)
+	if err != nil {
+		_ = backupLock.Release()
+		t.Fatal(err)
+	}
+	if ledgerAfterDel.Repositories["1"].State != ledger.StatusUpToDate {
+		_ = backupLock.Release()
+		t.Fatalf("expected ledger entry 1 untouched while .backup.lock held, got %s", ledgerAfterDel.Repositories["1"].State)
+	}
+
+	// 4. Release .backup.lock; DELETE now updates ledger immediately with ledger_deferred=false.
+	if err := backupLock.Release(); err != nil {
+		t.Fatal(err)
+	}
+	delRec2 := doAuth(http.MethodDelete, "/api/v1/targets/muidea/beta", "")
+	if delRec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 on delete after lock release, got %d: %s", delRec2.Code, delRec2.Body.String())
+	}
+	var delResp2 struct {
+		Removed        string `json:"removed"`
+		LedgerDeferred bool   `json:"ledger_deferred"`
+	}
+	if err := json.Unmarshal(delRec2.Body.Bytes(), &delResp2); err != nil {
+		t.Fatal(err)
+	}
+	if delResp2.Removed != "muidea/beta" || delResp2.LedgerDeferred {
+		t.Fatalf("expected ledger_deferred=false after lock release, got %+v", delResp2)
+	}
+	ledgerFinal, err := ledger.LoadLedger(backupRoot)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ledgerFinal.Repositories["2"].State != ledger.StatusUnmanaged {
+		t.Fatalf("expected ledger entry 2 to be unmanaged after lock release, got %s", ledgerFinal.Repositories["2"].State)
 	}
 }

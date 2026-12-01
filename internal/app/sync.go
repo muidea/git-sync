@@ -125,7 +125,12 @@ func RunSyncWithOptions(ctx context.Context, cfg *config.Config, logger *slog.Lo
 		return failFatal("load repo_ledger.json failed", err)
 	}
 
+	targetsLock, err := ledger.AcquireTargetsLock(cfg.Storage.RootDir)
+	if err != nil {
+		return failFatal("acquire targets lock failed", err)
+	}
 	targetsFile, _, err := ledger.LoadOrMigrateTargets(cfg.Storage.RootDir, cfg.Targets)
+	_ = targetsLock.Release()
 	if err != nil {
 		return failFatal("load targets.json failed", err)
 	}
